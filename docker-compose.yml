@@ -1,0 +1,14 @@
+services:
+  crypto-momentum-bot:
+    build: .
+    restart: unless-stopped
+    container_name: crypto-momentum-bot
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PYTHONPATH=/app
+    volumes:
+      - "./src:/app/src"
+      - "./data:/app/data"
+    command: python -m src.main

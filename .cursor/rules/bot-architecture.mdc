@@ -1,0 +1,14 @@
+---
+description: Crypto momentum bot architecture and safety rules
+alwaysApply: true
+---
+
+# Crypto Momentum Bot Rules
+
+- Keep strategy and execution physically separate. Strategy modules produce typed signals; only `src/execution/` may submit orders.
+- Do not add sentiment, LLM, news, or AI calls to the hot trading loop. Market decisions use exchange data only.
+- Default to dry-run and testnet. Live trading requires `BOT_DRY_RUN=false`, `ENABLE_LIVE_TRADING=true`, and `BINANCE_TESTNET=false`.
+- Use async-first I/O and keep blocking calls out of workers.
+- Use Pydantic V2 models and explicit type hints for public interfaces.
+- Route every order through `KillSwitch.assert_can_execute()` before execution.
+- Never log secrets, API keys, Telegram tokens, or raw environment files.

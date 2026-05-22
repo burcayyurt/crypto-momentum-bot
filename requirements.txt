@@ -1,0 +1,4 @@
+aiohttp
+ccxt
+pydantic>=2
+websockets

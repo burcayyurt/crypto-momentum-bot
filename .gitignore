@@ -1,0 +1,23 @@
+# Security and environment variables
+.env
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Cache files
+__pycache__/
+*.pyc
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Bot runtime data (balances, open positions, trade history)
+data/*
+!data/.gitkeep
+
+# IDE / OS / editor history
+.DS_Store
+.history/
