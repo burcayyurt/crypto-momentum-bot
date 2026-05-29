@@ -21,10 +21,10 @@ class TradeStatistics(BaseModel):
     losing_trades: int = 0
     breakeven_trades: int = 0
     win_rate_pct: Decimal = Field(default=Decimal("0"))
-    total_pnl_usdt: Decimal = Field(default=Decimal("0"))
+    total_pnl_usdc: Decimal = Field(default=Decimal("0"))
     avg_pnl_pct: Decimal = Field(default=Decimal("0"))
-    best_trade_pnl_usdt: Decimal | None = None
-    worst_trade_pnl_usdt: Decimal | None = None
+    best_trade_pnl_usdc: Decimal | None = None
+    worst_trade_pnl_usdc: Decimal | None = None
     trailing_stop_exits: int = 0
     stop_loss_exits: int = 0
     by_symbol: dict[str, int] = Field(default_factory=dict)
@@ -123,10 +123,10 @@ class TradeStore:
             losing_trades=losses,
             breakeven_trades=breakeven,
             win_rate_pct=win_rate.quantize(Decimal("0.01")),
-            total_pnl_usdt=total_pnl.quantize(Decimal("0.0001")),
+            total_pnl_usdc=total_pnl.quantize(Decimal("0.0001")),
             avg_pnl_pct=avg_pct.quantize(Decimal("0.01")),
-            best_trade_pnl_usdt=best,
-            worst_trade_pnl_usdt=worst,
+            best_trade_pnl_usdc=best,
+            worst_trade_pnl_usdc=worst,
             trailing_stop_exits=trailing,
             stop_loss_exits=stop_loss,
             by_symbol=by_symbol,
@@ -171,13 +171,13 @@ def format_statistics_message(stats: TradeStatistics) -> str:
         f"Total trades: {stats.total_trades}",
         f"Winning: {stats.winning_trades} | Losing: {stats.losing_trades} | Breakeven: {stats.breakeven_trades}",
         f"Win rate: {stats.win_rate_pct}%",
-        f"Total PnL: {stats.total_pnl_usdt} USDT",
+        f"Total PnL: {stats.total_pnl_usdc} USDC",
         f"Average return: {stats.avg_pnl_pct}%",
     ]
-    if stats.best_trade_pnl_usdt is not None:
-        lines.append(f"Best trade: {stats.best_trade_pnl_usdt} USDT")
-    if stats.worst_trade_pnl_usdt is not None:
-        lines.append(f"Worst trade: {stats.worst_trade_pnl_usdt} USDT")
+    if stats.best_trade_pnl_usdc is not None:
+        lines.append(f"Best trade: {stats.best_trade_pnl_usdc} USDC")
+    if stats.worst_trade_pnl_usdc is not None:
+        lines.append(f"Worst trade: {stats.worst_trade_pnl_usdc} USDC")
     lines.append(f"Exits: Trailing {stats.trailing_stop_exits} | Stop {stats.stop_loss_exits}")
     if stats.by_symbol:
         symbol_lines = ", ".join(f"{sym} ({cnt})" for sym, cnt in sorted(stats.by_symbol.items()))
@@ -197,7 +197,7 @@ def format_trades_message(trades: list[TradeResult], limit: int) -> str:
         lines.append(
             f"{icon} <b>{trade.symbol}</b> [{mode}] {closed}\n"
             f"  Entry {trade.entry_price:.2f} → Exit {trade.exit_price:.2f} | "
-            f"{trade.realized_pnl:.4f} USDT ({trade.realized_pnl_pct:.2f}%) | {trade.exit_reason.value}"
+            f"{trade.realized_pnl:.4f} USDC ({trade.realized_pnl_pct:.2f}%) | {trade.exit_reason.value}"
         )
     return "\n".join(lines)
 
@@ -209,5 +209,6 @@ def format_help_message() -> str:
         "/trades — Last 10 closed trades\n"
         "/positions — List active open positions\n"
         "/help — This message\n"
-        "/kill or /stop — Stop the bot (kill switch)"
+        "/kill or /stop — Lock entries (kill switch)\n"
+        "/unlock — Unlock kill switch and resume BUY signals"
     )

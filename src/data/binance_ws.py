@@ -89,7 +89,7 @@ class MarketSnapshot(BaseModel):
 
 
 class BinanceWebSocketConfig(BaseModel):
-    symbols: tuple[str, ...] = ("USDT/USDC", "PAXG/USDT")
+    symbols: tuple[str, ...] = Field(min_length=1)
     websocket_base_url: str = "wss://stream.binance.com:9443/stream?streams="
     rest_base_url: str | None = None
     use_testnet_rest: bool = False
@@ -126,8 +126,8 @@ class BinanceWebSocketConfig(BaseModel):
 
 
 class BinanceWebSocketFeed:
-    def __init__(self, config: BinanceWebSocketConfig | None = None) -> None:
-        self.config = config or BinanceWebSocketConfig()
+    def __init__(self, config: BinanceWebSocketConfig) -> None:
+        self.config = config
         self._latest_books: dict[str, tuple[OrderBookLevel | None, OrderBookLevel | None]] = {}
         self._book_states: dict[str, SymbolOrderBookState] = {}
         self._stopped = asyncio.Event()

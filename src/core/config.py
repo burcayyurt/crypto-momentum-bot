@@ -17,12 +17,27 @@ def _get_decimal(name: str, default: str) -> Decimal:
     return Decimal(os.getenv(name, default))
 
 
-def _get_symbols(name: str, default: str) -> tuple[str, ...]:
-    return tuple(symbol.strip() for symbol in os.getenv(name, default).split(",") if symbol.strip())
+def _get_decimal_env(primary: str, fallback: str, default: str) -> Decimal:
+    value = os.getenv(primary)
+    if value is None or not value.strip():
+        value = os.getenv(fallback)
+    if value is None or not value.strip():
+        return Decimal(default)
+    return Decimal(value)
+
+
+def _require_symbols(name: str) -> tuple[str, ...]:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        raise ValueError(f"{name} is required (comma-separated trading pairs, e.g. SOL/USDC,NEAR/USDC)")
+    symbols = tuple(symbol.strip() for symbol in raw.split(",") if symbol.strip())
+    if not symbols:
+        raise ValueError(f"{name} must contain at least one trading pair")
+    return symbols
 
 
 class BotSettings(BaseModel):
-    symbols: tuple[str, ...] = ("USDT/USDC", "PAXG/USDT")
+    symbols: tuple[str, ...]
     log_level: str = "INFO"
 
     binance_api_key: SecretStr | None = None
@@ -30,10 +45,12 @@ class BotSettings(BaseModel):
     bot_dry_run: bool = True
     binance_testnet: bool = True
     enable_live_trading: bool = False
-    default_order_usdt_amount: Decimal = Field(default=Decimal("25.0"), gt=Decimal("0"))
+    default_order_usdc_amount: Decimal = Field(default=Decimal("25.0"), gt=Decimal("0"))
 
     volume_spike_multiplier: Decimal = Field(default=Decimal("2.0"), gt=Decimal("0"))
-    min_recent_volume_usdt: Decimal = Field(default=Decimal("500.0"), ge=Decimal("0"))
+    min_recent_volume_usdc: Decimal = Field(default=Decimal("500.0"), ge=Decimal("0"))
+    min_signal_candle_retr_pct: Decimal = Field(default=Decimal("0.8"), ge=Decimal("0"))
+    min_candle_body_ratio: Decimal = Field(default=Decimal("0.60"), ge=Decimal("0"), le=Decimal("1"))
     taker_fee_bps: Decimal = Field(default=Decimal("10"), ge=Decimal("0"))
     max_allowed_spread_bps: Decimal = Field(default=Decimal("5.0"), ge=Decimal("0"))
 
@@ -41,11 +58,33 @@ class BotSettings(BaseModel):
     max_balance_loss_pct: Decimal = Field(default=Decimal("2.0"), gt=Decimal("0"))
     max_consecutive_cancellations: int = Field(default=3, gt=0)
     balance_check_interval_seconds: int = Field(default=15, gt=0)
+    drawdown_confirm_seconds: int = Field(
+        default=3,
+        ge=0,
+        description="Wait and re-check equity before tripping on drawdown (0 = immediate trip)",
+    )
 
     initial_sl_pct: Decimal = Field(default=Decimal("0.98"), gt=Decimal("0"))
     trailing_callback_pct: Decimal = Field(default=Decimal("0.005"), gt=Decimal("0"))
     trailing_arm_pct: Decimal = Field(default=Decimal("0.003"), ge=Decimal("0"))
+    break_even_trigger_pct: Decimal = Field(default=Decimal("0.5"), ge=Decimal("0"))
+    break_even_profit_pct: Decimal = Field(default=Decimal("0.1"), ge=Decimal("0"))
     re_entry_cooldown_seconds: int = Field(default=30, ge=0)
+    position_timeout_minutes: int = Field(default=240, ge=0)
+    momentum_fade_minutes: int = Field(default=10, ge=0)
+    momentum_fade_max_peak_pct: Decimal = Field(default=Decimal("0.3"), ge=Decimal("0"))
+    symbol_cooldown_minutes: int = Field(default=15, ge=0)
+    max_execution_slippage_pct: Decimal = Field(
+        default=Decimal("0.5"),
+        ge=Decimal("0"),
+        description="Reject BUY if fresh REST ask exceeds signal ask by more than this percent",
+    )
+
+    market_regime_enabled: bool = True
+    market_regime_btc_symbol: str = "BTC/USDC"
+    market_regime_ema_period: int = Field(default=20, gt=0)
+    market_regime_timeframe: str = "1h"
+    market_regime_refresh_seconds: int = Field(default=90, gt=0)
 
     telegram_bot_token: SecretStr | None = None
     telegram_chat_id: str | None = None
@@ -57,6 +96,12 @@ class BotSettings(BaseModel):
     sanity_alert_debounce_seconds: int = Field(default=30, ge=0)
     trade_history_path: str = "data/trade_history.json"
     open_positions_path: str = "data/open_positions.json"
+
+    @model_validator(mode="after")
+    def validate_symbols(self) -> BotSettings:
+        if not self.symbols:
+            raise ValueError("BOT_SYMBOLS must contain at least one trading pair")
+        return self
 
     @model_validator(mode="after")
     def validate_live_trading_guard(self) -> BotSettings:
@@ -71,26 +116,49 @@ class BotSettings(BaseModel):
     @classmethod
     def from_env(cls) -> BotSettings:
         return cls(
-            symbols=_get_symbols("BOT_SYMBOLS", "USDT/USDC,PAXG/USDT"),
+            symbols=_require_symbols("BOT_SYMBOLS"),
             log_level=os.getenv("LOG_LEVEL", "INFO"),
             binance_api_key=os.getenv("BINANCE_API_KEY") or None,
             binance_api_secret=os.getenv("BINANCE_API_SECRET") or None,
             bot_dry_run=_get_bool("BOT_DRY_RUN", True),
             binance_testnet=_get_bool("BINANCE_TESTNET", True),
             enable_live_trading=_get_bool("ENABLE_LIVE_TRADING", False),
-            default_order_usdt_amount=_get_decimal("DEFAULT_ORDER_USDT_AMOUNT", "25.0"),
+            default_order_usdc_amount=_get_decimal_env(
+                "DEFAULT_ORDER_USDC_AMOUNT",
+                "DEFAULT_ORDER_USDT_AMOUNT",
+                "25.0",
+            ),
             volume_spike_multiplier=_get_decimal("VOLUME_SPIKE_MULTIPLIER", "2.0"),
-            min_recent_volume_usdt=_get_decimal("MIN_RECENT_VOLUME_USDT", "500.0"),
+            min_recent_volume_usdc=_get_decimal_env(
+                "MIN_RECENT_VOLUME_USDC",
+                "MIN_RECENT_VOLUME_USDT",
+                "500.0",
+            ),
+            min_signal_candle_retr_pct=_get_decimal("MIN_SIGNAL_CANDLE_RETR_PCT", "0.8"),
+            min_candle_body_ratio=_get_decimal("MIN_CANDLE_BODY_RATIO", "0.60"),
             taker_fee_bps=_get_decimal("TAKER_FEE_BPS", "10"),
             max_allowed_spread_bps=_get_decimal("MAX_ALLOWED_SPREAD_BPS", "5.0"),
             api_latency_limit_ms=int(os.getenv("API_LATENCY_LIMIT_MS", "1500")),
             max_balance_loss_pct=_get_decimal("MAX_BALANCE_LOSS_PCT", "2.0"),
             max_consecutive_cancellations=int(os.getenv("MAX_CONSECUTIVE_CANCELLATIONS", "3")),
             balance_check_interval_seconds=int(os.getenv("BALANCE_CHECK_INTERVAL_SECONDS", "15")),
+            drawdown_confirm_seconds=int(os.getenv("DRAWDOWN_CONFIRM_SECONDS", "3")),
             initial_sl_pct=_get_decimal("INITIAL_SL_PCT", "0.98"),
             trailing_callback_pct=_get_decimal("TRAILING_CALLBACK_PCT", "0.005"),
             trailing_arm_pct=_get_decimal("TRAILING_ARM_PCT", "0.003"),
+            break_even_trigger_pct=_get_decimal("BREAK_EVEN_TRIGGER_PCT", "0.5"),
+            break_even_profit_pct=_get_decimal("BREAK_EVEN_PROFIT_PCT", "0.1"),
             re_entry_cooldown_seconds=int(os.getenv("RE_ENTRY_COOLDOWN_SECONDS", "30")),
+            position_timeout_minutes=int(os.getenv("POSITION_TIMEOUT_MINUTES", "240")),
+            momentum_fade_minutes=int(os.getenv("MOMENTUM_FADE_MINUTES", "10")),
+            momentum_fade_max_peak_pct=_get_decimal("MOMENTUM_FADE_MAX_PEAK_PCT", "0.3"),
+            symbol_cooldown_minutes=int(os.getenv("SYMBOL_COOLDOWN_MINUTES", "15")),
+            max_execution_slippage_pct=_get_decimal("MAX_EXECUTION_SLIPPAGE_PCT", "0.5"),
+            market_regime_enabled=_get_bool("MARKET_REGIME_ENABLED", True),
+            market_regime_btc_symbol=os.getenv("MARKET_REGIME_BTC_SYMBOL", "BTC/USDC"),
+            market_regime_ema_period=int(os.getenv("MARKET_REGIME_EMA_PERIOD", "20")),
+            market_regime_timeframe=os.getenv("MARKET_REGIME_TIMEFRAME", "1h"),
+            market_regime_refresh_seconds=int(os.getenv("MARKET_REGIME_REFRESH_SECONDS", "90")),
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN") or None,
             telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID") or None,
             telegram_poll_enabled=_get_bool("TELEGRAM_POLL_ENABLED", False),

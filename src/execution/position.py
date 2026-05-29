@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field
 class ExitReason(str, Enum):
     STOP_LOSS = "stop_loss"
     TRAILING_STOP = "trailing_stop"
+    TIMEOUT = "timeout"
+    MOMENTUM_FADE = "momentum_fade"
     MANUAL = "manual"
 
 

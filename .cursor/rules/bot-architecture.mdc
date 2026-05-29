@@ -10,5 +10,5 @@ alwaysApply: true
 - Default to dry-run and testnet. Live trading requires `BOT_DRY_RUN=false`, `ENABLE_LIVE_TRADING=true`, and `BINANCE_TESTNET=false`.
 - Use async-first I/O and keep blocking calls out of workers.
 - Use Pydantic V2 models and explicit type hints for public interfaces.
-- Route every order through `KillSwitch.assert_can_execute()` before execution.
+- Route every BUY order through `KillSwitch.assert_can_enter()` before execution. SELL exits (stop-loss/trailing) must remain allowed when locked.
 - Never log secrets, API keys, Telegram tokens, or raw environment files.

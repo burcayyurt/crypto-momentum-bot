@@ -9,9 +9,10 @@ from src.core.config import BotSettings
 from src.core.sanity_check import TelegramNotifier
 from src.data.binance_ws import MarketSnapshot
 from src.execution.open_position_store import OpenPositionStore
-from src.execution.order_engine import OrderEngine, OrderRequest, OrderSide, OrderStatus
+from src.execution.order_engine import OrderEngine, OrderRequest, OrderSide, OrderStatus, OrderType
 from src.execution.position import ExitReason, Position
 from src.execution.trade_store import TradeStore, build_trade_result
+from src.risk.kill_switch import ExecutionLockedError
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,22 @@ def _format_open_duration(opened_at: datetime, now: datetime) -> str:
     return f"{seconds}s"
 
 
+def _should_momentum_fade(position: Position, settings: BotSettings, now: datetime) -> bool:
+    if settings.momentum_fade_minutes <= 0:
+        return False
+    open_duration = now - position.created_at
+    if open_duration < timedelta(minutes=settings.momentum_fade_minutes):
+        return False
+    if position.entry_price <= 0:
+        return False
+    peak_gain_pct = ((position.highest_price - position.entry_price) / position.entry_price) * Decimal("100")
+    return peak_gain_pct < settings.momentum_fade_max_peak_pct
+
+
+def _reporting_peak(highest: Decimal, executed_price: Decimal) -> Decimal:
+    return max(highest, executed_price)
+
+
 def format_close_notification_message(
     *,
     position: Position,
@@ -45,46 +62,66 @@ def format_close_notification_message(
     realized_pnl_pct: Decimal,
     dry_run: bool,
 ) -> str:
+    reporting_peak = _reporting_peak(position.highest_price, executed_price)
     peak_gain_pct = (
-        ((position.highest_price - position.entry_price) / position.entry_price) * Decimal("100")
+        ((reporting_peak - position.entry_price) / position.entry_price) * Decimal("100")
         if position.entry_price > 0
         else Decimal("0")
     )
     left_on_table_pct = (
-        ((position.highest_price - executed_price) / position.highest_price) * Decimal("100")
-        if position.highest_price > 0
+        ((reporting_peak - executed_price) / reporting_peak) * Decimal("100")
+        if reporting_peak > 0
         else Decimal("0")
     )
     is_dry_run = "[SIMULATION] " if dry_run else ""
     pnl_icon = "🟢" if realized_pnl > 0 else "🔴" if realized_pnl < 0 else "⚪"
-    reason_label = "TRAILING STOP" if reason == ExitReason.TRAILING_STOP else reason.value.upper()
+    reason_label = {
+        ExitReason.TRAILING_STOP: "TRAILING STOP",
+        ExitReason.TIMEOUT: "TIMEOUT",
+        ExitReason.MOMENTUM_FADE: "MOMENTUM FADE",
+    }.get(reason, reason.value.upper())
+    if reason == ExitReason.TIMEOUT:
+        stop_line = f"Exit trigger: position timeout ({effective_stop:.4f} bid reference)\n"
+    elif reason == ExitReason.MOMENTUM_FADE:
+        stop_line = f"Exit trigger: momentum fade ({effective_stop:.4f} bid reference)\n"
+    else:
+        stop_line = f"Stop trigger: {effective_stop:.4f} | Reason: {reason_label}\n"
 
     return (
         f"{pnl_icon} <b>{is_dry_run}POSITION CLOSED</b>\n"
         f"Symbol: {position.symbol}\n"
         f"Amount: {position.amount}\n"
         f"Entry: {position.entry_price:.4f} → Exit: {executed_price:.4f}\n"
-        f"Peak (bid): {position.highest_price:.4f} (+{peak_gain_pct:.2f}% from entry)\n"
-        f"Stop trigger: {effective_stop:.4f} | Reason: {reason_label}\n"
+        f"Peak (bid): {reporting_peak:.4f} (+{peak_gain_pct:.2f}% from entry)\n"
+        f"{stop_line}"
         f"Gave back from peak: {left_on_table_pct:.2f}%\n"
-        f"PnL: {realized_pnl:.4f} USDT ({realized_pnl_pct:.2f}%)"
+        f"PnL: {realized_pnl:.4f} USDC ({realized_pnl_pct:.2f}%)"
     )
 
 
-def format_open_positions_message(positions: list[Position]) -> str:
+def format_open_positions_message(
+    positions: list[Position],
+    current_prices: dict[str, Decimal] | None = None,
+) -> str:
     now = datetime.now(timezone.utc)
     if not positions:
         return "📂 <b>Open Positions</b>\nNo open positions right now."
 
+    prices = current_prices or {}
     lines = ["📂 <b>Open Positions</b>", f"Total: {len(positions)}", ""]
     for position in sorted(positions, key=lambda item: item.symbol):
         duration = _format_open_duration(position.created_at, now)
         notional = position.amount * position.entry_price
+        current_price = prices.get(position.symbol)
+        current_line = (
+            f"  Current (bid): {current_price:.4f}\n" if current_price is not None else "  Current (bid): —\n"
+        )
         lines.append(
             f"• <b>{position.symbol}</b>\n"
             f"  Amount: {position.amount}\n"
             f"  Entry: {position.entry_price:.4f} | Peak: {position.highest_price:.4f}\n"
-            f"  Approx. value: {notional:.2f} USDT\n"
+            f"{current_line}"
+            f"  Approx. value: {notional:.2f} USDC\n"
             f"  Open for: {duration}"
         )
     return "\n".join(lines)
@@ -108,6 +145,12 @@ class PositionManager:
         self.positions: dict[str, Position] = {}
         self._cooldown_until: dict[str, datetime] = {}
         self._highest_persist_tasks: dict[str, asyncio.Task[None]] = {}
+        self._last_bid_prices: dict[str, Decimal] = {}
+        self._break_even_announced: set[str] = set()
+
+    def _discard_position(self, symbol: str) -> None:
+        self._break_even_announced.discard(symbol)
+        del self.positions[symbol]
 
     def _cancel_highest_persist(self, symbol: str) -> None:
         task = self._highest_persist_tasks.pop(symbol, None)
@@ -145,22 +188,36 @@ class PositionManager:
     async def format_open_positions_message(self) -> str:
         async with self._lock:
             positions = [position.model_copy(deep=True) for position in self.positions.values()]
-        return format_open_positions_message(positions)
+            current_prices = dict(self._last_bid_prices)
+        return format_open_positions_message(positions, current_prices)
 
-    async def add_position(self, symbol: str, amount: Decimal, entry_price: Decimal) -> None:
+    async def add_position(
+        self,
+        symbol: str,
+        amount: Decimal,
+        entry_price: Decimal,
+        initial_bid: Decimal | None = None,
+    ) -> None:
         async with self._lock:
             if symbol in self.positions:
                 logger.warning("Position for %s already exists. Overwriting.", symbol)
 
+            peak_bid = initial_bid or self._last_bid_prices.get(symbol) or entry_price
             position = Position(
                 symbol=symbol,
                 amount=amount,
                 entry_price=entry_price,
-                highest_price=entry_price,
+                highest_price=peak_bid,
             )
             self._cancel_highest_persist(symbol)
             self.positions[symbol] = position
-            logger.info("Added position for %s: amount=%s, entry_price=%s", symbol, amount, entry_price)
+            logger.info(
+                "Added position for %s: amount=%s, entry_price=%s, initial_peak_bid=%s",
+                symbol,
+                amount,
+                entry_price,
+                peak_bid,
+            )
 
         await self.open_position_store.upsert(position)
 
@@ -244,18 +301,73 @@ class PositionManager:
                 return False
             return True
 
+    async def cooldown_remaining_minutes(self, symbol: str) -> int | None:
+        async with self._lock:
+            until = self._cooldown_until.get(symbol)
+            if until is None:
+                return None
+            remaining_seconds = (until - datetime.now(timezone.utc)).total_seconds()
+            if remaining_seconds <= 0:
+                return None
+            return max(1, int(remaining_seconds // 60) + (1 if remaining_seconds % 60 else 0))
+
+    def _initial_stop_price(self, position: Position) -> Decimal:
+        return position.entry_price * self.settings.initial_sl_pct
+
+    def _break_even_stop_price(self, position: Position) -> Decimal | None:
+        if self.settings.break_even_trigger_pct <= 0:
+            return None
+        trigger_price = position.entry_price * (
+            Decimal("1") + self.settings.break_even_trigger_pct / Decimal("100")
+        )
+        if position.highest_price < trigger_price:
+            return None
+        return position.entry_price * (
+            Decimal("1") + self.settings.break_even_profit_pct / Decimal("100")
+        )
+
+    def _floor_stop_price(self, position: Position) -> Decimal:
+        initial_stop = self._initial_stop_price(position)
+        break_even_stop = self._break_even_stop_price(position)
+        if break_even_stop is not None:
+            return max(initial_stop, break_even_stop)
+        return initial_stop
+
+    def _maybe_announce_break_even(self, symbol: str, position: Position) -> None:
+        break_even_stop = self._break_even_stop_price(position)
+        if break_even_stop is None:
+            return
+        current_stop = self._initial_stop_price(position)
+        if break_even_stop <= current_stop:
+            return
+        if symbol in self._break_even_announced:
+            return
+        self._break_even_announced.add(symbol)
+        logger.info(
+            "Break-even activated for %s. Stop-loss moved up to %.4f (+%s%%) to secure capital and cover fees.",
+            symbol,
+            break_even_stop,
+            self.settings.break_even_profit_pct,
+        )
+
     def _compute_effective_stop(self, position: Position) -> tuple[Decimal, ExitReason]:
-        initial_stop = position.entry_price * self.settings.initial_sl_pct
+        floor_stop = self._floor_stop_price(position)
         arm_price = position.entry_price * (Decimal("1") + self.settings.trailing_arm_pct)
         trailing_active = position.highest_price >= arm_price
         trailing_stop = position.highest_price * (Decimal("1") - self.settings.trailing_callback_pct)
 
         if trailing_active:
-            effective_stop = max(initial_stop, trailing_stop)
-            if effective_stop == trailing_stop and trailing_stop > initial_stop:
+            effective_stop = max(floor_stop, trailing_stop)
+            if effective_stop == trailing_stop and trailing_stop > floor_stop:
                 return effective_stop, ExitReason.TRAILING_STOP
             return effective_stop, ExitReason.STOP_LOSS
-        return initial_stop, ExitReason.STOP_LOSS
+        return floor_stop, ExitReason.STOP_LOSS
+
+    def _track_peak_bid(self, symbol: str, bid_price: Decimal, position: Position) -> None:
+        previous_highest = position.highest_price
+        position.update_highest_price(bid_price)
+        if position.highest_price > previous_highest:
+            self._schedule_highest_persist(symbol)
 
     async def on_market_snapshot(self, snapshot: MarketSnapshot) -> None:
         symbol = snapshot.symbol
@@ -266,32 +378,84 @@ class PositionManager:
         if bid_price <= 0:
             return
 
-        close_args: tuple[Position, Decimal, ExitReason, Decimal] | None = None
+        close_args: tuple[Position, Decimal, ExitReason, Decimal, OrderType] | None = None
+        now = datetime.now(timezone.utc)
         async with self._lock:
+            self._last_bid_prices[symbol] = bid_price
             position = self.positions.get(symbol)
             if position is None:
                 return
 
-            previous_highest = position.highest_price
-            position.update_highest_price(bid_price)
-            if position.highest_price > previous_highest:
-                self._schedule_highest_persist(symbol)
+            self._track_peak_bid(symbol, bid_price, position)
 
-            effective_stop, exit_reason = self._compute_effective_stop(position)
+            timeout_minutes = self.settings.position_timeout_minutes
+            if timeout_minutes > 0:
+                open_duration = now - position.created_at
+                if open_duration >= timedelta(minutes=timeout_minutes):
+                    self._cancel_highest_persist(symbol)
+                    open_mins = int(open_duration.total_seconds() // 60)
+                    logger.info(
+                        "Position %s closed due to timeout (open for > %s mins, actual=%s mins). Freeing up capital.",
+                        symbol,
+                        timeout_minutes,
+                        open_mins,
+                    )
+                    close_args = (
+                        position.model_copy(deep=True),
+                        bid_price,
+                        ExitReason.TIMEOUT,
+                        bid_price,
+                        OrderType.MARKET,
+                    )
+                    self._discard_position(symbol)
 
-            if bid_price <= effective_stop:
+            if close_args is None and _should_momentum_fade(position, self.settings, now):
                 self._cancel_highest_persist(symbol)
-                logger.info(
-                    "Exit triggered for %s at %s (entry=%s, highest=%s, stop=%s, reason=%s)",
-                    symbol,
-                    bid_price,
-                    position.entry_price,
-                    position.highest_price,
-                    effective_stop,
-                    exit_reason.value,
+                open_mins = int((now - position.created_at).total_seconds() // 60)
+                peak_gain_pct = (
+                    ((position.highest_price - position.entry_price) / position.entry_price) * Decimal("100")
+                    if position.entry_price > 0
+                    else Decimal("0")
                 )
-                close_args = (position.model_copy(deep=True), bid_price, exit_reason, effective_stop)
-                del self.positions[symbol]
+                logger.info(
+                    "Position %s closed due to momentum fade (open %sm, peak gain %.2f%% < %.2f%%). Freeing up capital.",
+                    symbol,
+                    open_mins,
+                    peak_gain_pct,
+                    self.settings.momentum_fade_max_peak_pct,
+                )
+                close_args = (
+                    position.model_copy(deep=True),
+                    bid_price,
+                    ExitReason.MOMENTUM_FADE,
+                    bid_price,
+                    OrderType.MARKET,
+                )
+                self._discard_position(symbol)
+
+            if close_args is None:
+                self._maybe_announce_break_even(symbol, position)
+                effective_stop, exit_reason = self._compute_effective_stop(position)
+
+                if bid_price <= effective_stop:
+                    self._cancel_highest_persist(symbol)
+                    logger.info(
+                        "Exit triggered for %s at %s (entry=%s, highest=%s, stop=%s, reason=%s)",
+                        symbol,
+                        bid_price,
+                        position.entry_price,
+                        position.highest_price,
+                        effective_stop,
+                        exit_reason.value,
+                    )
+                    close_args = (
+                        position.model_copy(deep=True),
+                        bid_price,
+                        exit_reason,
+                        effective_stop,
+                        OrderType.MARKET,
+                    )
+                    self._discard_position(symbol)
 
         if close_args is not None:
             await self._close_position(*close_args)
@@ -302,12 +466,37 @@ class PositionManager:
         await self.open_position_store.upsert(position)
         logger.warning("Restored open position for %s after failed exit", position.symbol)
 
-    async def _set_cooldown(self, symbol: str) -> None:
-        cooldown_seconds = self.settings.re_entry_cooldown_seconds
-        if cooldown_seconds <= 0:
+    def _cooldown_for_exit(self, reason: ExitReason) -> timedelta | None:
+        if reason == ExitReason.TRAILING_STOP:
+            seconds = self.settings.re_entry_cooldown_seconds
+            if seconds <= 0:
+                return None
+            return timedelta(seconds=seconds)
+        minutes = self.settings.symbol_cooldown_minutes
+        if minutes <= 0:
+            return None
+        return timedelta(minutes=minutes)
+
+    async def _set_cooldown(self, symbol: str, reason: ExitReason) -> None:
+        duration = self._cooldown_for_exit(reason)
+        if duration is None:
             return
         async with self._lock:
-            self._cooldown_until[symbol] = datetime.now(timezone.utc) + timedelta(seconds=cooldown_seconds)
+            self._cooldown_until[symbol] = datetime.now(timezone.utc) + duration
+        if reason == ExitReason.TRAILING_STOP:
+            logger.info(
+                "Cooldown for %s: %ss after %s (successful exit)",
+                symbol,
+                int(duration.total_seconds()),
+                reason.value,
+            )
+        else:
+            logger.info(
+                "Cooldown for %s: %sm after %s (prevent fee bleed)",
+                symbol,
+                int(duration.total_seconds() // 60),
+                reason.value,
+            )
 
     async def _close_position(
         self,
@@ -315,15 +504,42 @@ class PositionManager:
         trigger_price: Decimal,
         reason: ExitReason,
         effective_stop: Decimal,
+        order_type: OrderType = OrderType.MARKET,
     ) -> None:
+        sell_amount = await self.order_engine.resolve_exit_sell_amount(position.symbol, position.amount)
+        if sell_amount is None:
+            logger.error("Could not resolve sell amount for %s exit", position.symbol)
+            await self._restore_position(position)
+            if self.notifier:
+                await self.notifier.send_message(
+                    f"❌ <b>EXIT FAILED</b>\nSymbol: {position.symbol}\n"
+                    f"Could not resolve sell amount (insufficient balance or exchange rules)."
+                )
+            return
+
+        sell_price = None if reason in {ExitReason.TIMEOUT, ExitReason.MOMENTUM_FADE} else trigger_price
         request = OrderRequest(
             symbol=position.symbol,
             side=OrderSide.SELL,
-            amount=position.amount,
-            price=trigger_price,
+            order_type=order_type,
+            amount=sell_amount,
+            price=sell_price,
         )
 
-        result = await self.order_engine.submit_order(request)
+        try:
+            result = await self.order_engine.submit_order(request)
+        except ExecutionLockedError as exc:
+            logger.error(
+                "Exit sell unexpectedly blocked for %s while kill switch locked: %s",
+                position.symbol,
+                exc,
+            )
+            await self._restore_position(position)
+            if self.notifier:
+                await self.notifier.send_message(
+                    f"❌ <b>EXIT BLOCKED</b>\nSymbol: {position.symbol}\nKill switch blocked sell unexpectedly."
+                )
+            return
 
         if result.status == OrderStatus.REJECTED:
             logger.error("Sell order rejected for %s", position.symbol)
@@ -341,30 +557,31 @@ class PositionManager:
                 await self.notifier.send_message(f"❌ <b>SELL ORDER CANCELED</b>\nSymbol: {position.symbol}")
             return
 
-        sold_amount = position.amount
+        sold_amount = sell_amount
         if result.status == OrderStatus.PARTIAL and result.filled_amount > 0:
             sold_amount = self.order_engine.round_holding_amount(position.symbol, result.filled_amount)
             remaining = self.order_engine.round_holding_amount(
                 position.symbol,
-                position.amount - sold_amount,
+                sell_amount - sold_amount,
             )
             min_qty = self.order_engine.min_position_qty(position.symbol)
             if remaining >= min_qty:
                 await self._restore_position(position.model_copy(update={"amount": remaining}))
                 if self.notifier:
                     await self.notifier.send_message(
-                        f"⚠️ <b>PARTIAL SELL</b>\n{position.symbol}: sold {sold_amount}/{position.amount}, remainder still tracked."
+                        f"⚠️ <b>PARTIAL SELL</b>\n{position.symbol}: sold {sold_amount}/{sell_amount}, remainder still tracked."
                     )
                 return
 
         executed_price = result.executed_price if result.executed_price is not None else trigger_price
+        reporting_peak = _reporting_peak(position.highest_price, executed_price)
 
         trade_result = build_trade_result(
             symbol=position.symbol,
             amount=sold_amount,
             entry_price=position.entry_price,
             exit_price=executed_price,
-            highest_price=position.highest_price,
+            highest_price=reporting_peak,
             exit_reason=reason,
             dry_run=result.dry_run,
             opened_at=position.created_at,
@@ -373,7 +590,7 @@ class PositionManager:
         await self.trade_store.append(trade_result)
         self._cancel_highest_persist(position.symbol)
         await self.open_position_store.remove(position.symbol)
-        await self._set_cooldown(position.symbol)
+        await self._set_cooldown(position.symbol, reason)
 
         logger.info(
             "Position closed for %s: pnl=%s (%s%%), reason=%s, trade_id=%s",

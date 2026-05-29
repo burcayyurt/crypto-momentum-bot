@@ -9,6 +9,7 @@ from src.core.sanity_check import TelegramKillSwitchConfig
 
 class TelegramCommandType(str, Enum):
     KILL = "kill"
+    UNLOCK = "unlock"
     STATS = "stats"
     TRADES = "trades"
     POSITIONS = "positions"
@@ -27,6 +28,7 @@ _TRADES_ALIASES = {"/trades", "trades"}
 _HELP_ALIASES = {"/help", "help"}
 _POSITIONS_ALIASES = {"/positions", "positions"}
 _KILL_ALIASES = {"/kill", "/stop", "kill", "stop"}
+_UNLOCK_ALIASES = {"/unlock", "unlock"}
 
 
 def parse_command_text(text: str) -> TelegramCommandType | None:
@@ -36,6 +38,8 @@ def parse_command_text(text: str) -> TelegramCommandType | None:
     first_token = normalized.split()[0]
     if first_token in _KILL_ALIASES:
         return TelegramCommandType.KILL
+    if first_token in _UNLOCK_ALIASES:
+        return TelegramCommandType.UNLOCK
     if first_token in _STATS_ALIASES:
         return TelegramCommandType.STATS
     if first_token in _TRADES_ALIASES:

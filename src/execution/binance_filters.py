@@ -179,6 +179,47 @@ class BinanceFilterStore:
 
         return NormalizedOrder(symbol=symbol, amount=normalized_amount, price=normalized_price)
 
+    def normalize_sell_amount(self, symbol: str, amount: Decimal) -> Decimal:
+        filters = self._filters.get(symbol)
+        if filters is None:
+            raise FilterValidationError(symbol, f"No exchange filters loaded for {symbol}")
+
+        normalized_amount = round_down_to_step(amount, filters.step_size)
+        if normalized_amount <= 0:
+            raise FilterValidationError(
+                symbol,
+                f"Amount {amount} below step size {filters.step_size} after STEP_SIZE rounding",
+            )
+        if normalized_amount < filters.min_qty:
+            raise FilterValidationError(
+                symbol,
+                f"Amount {normalized_amount} below minQty {filters.min_qty}",
+            )
+        if filters.max_qty is not None and normalized_amount > filters.max_qty:
+            raise FilterValidationError(symbol, f"Amount {normalized_amount} above maxQty {filters.max_qty}")
+        return normalized_amount
+
+    def normalize_sell_order(
+        self,
+        symbol: str,
+        amount: Decimal,
+        price: Decimal | None,
+    ) -> NormalizedOrder:
+        filters = self._filters.get(symbol)
+        if filters is None:
+            raise FilterValidationError(symbol, f"No exchange filters loaded for {symbol}")
+
+        normalized_amount = self.normalize_sell_amount(symbol, amount)
+        normalized_price = round_down_to_step(price, filters.tick_size) if price is not None else None
+        if normalized_price is not None and filters.min_notional > 0:
+            notional = normalized_amount * normalized_price
+            if notional < filters.min_notional:
+                raise FilterValidationError(
+                    symbol,
+                    f"Notional {notional} below minNotional {filters.min_notional}",
+                )
+        return NormalizedOrder(symbol=symbol, amount=normalized_amount, price=normalized_price)
+
     def round_down_amount(self, symbol: str, amount: Decimal) -> Decimal:
         filters = self._filters.get(symbol)
         if filters is None:

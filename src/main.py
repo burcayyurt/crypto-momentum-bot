@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -33,10 +34,13 @@ from src.execution.trade_store import (
     format_trades_message,
 )
 from src.telegram.commands import TelegramCommandPoller, TelegramCommandType
-from src.risk.kill_switch import KillSwitch, RiskConfig, RiskEventType
+from src.risk.kill_switch import KillSwitch, RiskConfig, RiskEventType, ExecutionLockedError
+from src.strategy.market_regime import MarketRegimeFilter
 from src.strategy.spread_calc import SpreadCalculator, SpreadCalculatorConfig, SpreadSignal
 
 logger = logging.getLogger(__name__)
+
+SIGNAL_DEBOUNCE_SECONDS = 5.0
 
 
 def configure_logging(settings: BotSettings) -> None:
@@ -59,9 +63,11 @@ def build_spread_calculator(settings: BotSettings) -> SpreadCalculator:
     return SpreadCalculator(
         SpreadCalculatorConfig(
             volume_spike_multiplier=settings.volume_spike_multiplier,
-            min_recent_volume_usdt=settings.min_recent_volume_usdt,
+            min_recent_volume_usdc=settings.min_recent_volume_usdc,
             max_allowed_spread_bps=settings.max_allowed_spread_bps,
-            min_order_usdt_amount=settings.default_order_usdt_amount,
+            min_order_usdc_amount=settings.default_order_usdc_amount,
+            min_signal_candle_retr_pct=settings.min_signal_candle_retr_pct,
+            min_candle_body_ratio=settings.min_candle_body_ratio,
         )
     )
 
@@ -72,6 +78,7 @@ def build_kill_switch(settings: BotSettings) -> KillSwitch:
             api_latency_limit_ms=settings.api_latency_limit_ms,
             max_balance_loss_pct=settings.max_balance_loss_pct,
             max_consecutive_cancellations=settings.max_consecutive_cancellations,
+            drawdown_confirm_seconds=settings.drawdown_confirm_seconds,
         )
     )
 
@@ -85,7 +92,7 @@ def build_order_engine(settings: BotSettings, kill_switch: KillSwitch) -> OrderE
             dry_run=settings.bot_dry_run,
             testnet=settings.binance_testnet,
             enable_live_trading=settings.enable_live_trading,
-            default_order_usdt_amount=settings.default_order_usdt_amount,
+            default_order_usdc_amount=settings.default_order_usdc_amount,
         ),
     )
 
@@ -106,12 +113,31 @@ async def feed_worker(feed: BinanceWebSocketFeed, market_queue: asyncio.Queue[Ma
         await market_queue.put(snapshot)
 
 
+async def market_regime_worker(
+    settings: BotSettings,
+    market_regime: MarketRegimeFilter,
+) -> None:
+    if not settings.market_regime_enabled:
+        logger.info("Market regime filter is disabled")
+        return
+
+    while True:
+        try:
+            await market_regime.refresh()
+        except Exception as exc:
+            logger.warning("Market regime refresh failed: %s", exc)
+        await asyncio.sleep(settings.market_regime_refresh_seconds)
+
+
 async def strategy_worker(
     spread_calculator: SpreadCalculator,
     position_manager: PositionManager,
+    kill_switch: KillSwitch,
+    market_regime: MarketRegimeFilter,
     market_queue: asyncio.Queue[MarketSnapshot],
     signal_queue: asyncio.Queue[SpreadSignal],
 ) -> None:
+    last_signal_timestamp: dict[str, datetime] = {}
     while True:
         snapshot = await market_queue.get()
         try:
@@ -119,27 +145,62 @@ async def strategy_worker(
             
             signal_value = spread_calculator.on_market_snapshot(snapshot)
             if signal_value is not None:
-                if await position_manager.has_open_position(signal_value.symbol):
+                if kill_switch.is_locked:
+                    logger.debug(
+                        "Skip BUY signal for %s: kill switch locked (entries blocked, exits still active)",
+                        signal_value.symbol,
+                    )
+                elif not market_regime.is_market_bullish:
+                    logger.warning(
+                        "Skipping BUY signal for %s because BTC is trading below 1H EMA 20",
+                        signal_value.symbol,
+                    )
+                elif await position_manager.has_open_position(signal_value.symbol):
                     logger.debug(
                         "Skip BUY signal for %s: open position until exit (stop/trailing)",
                         signal_value.symbol,
                     )
                 elif await position_manager.is_in_cooldown(signal_value.symbol):
-                    logger.debug(
-                        "Skip BUY signal for %s: re-entry cooldown active",
-                        signal_value.symbol,
-                    )
+                    remaining = await position_manager.cooldown_remaining_minutes(signal_value.symbol)
+                    if (
+                        remaining is not None
+                        and remaining * 60 > position_manager.settings.re_entry_cooldown_seconds
+                    ):
+                        logger.warning(
+                            "Skipping BUY for %s. Symbol is in %d-minute cooldown to prevent fee bleed.",
+                            signal_value.symbol,
+                            remaining,
+                        )
+                    else:
+                        logger.debug(
+                            "Skip BUY signal for %s: re-entry cooldown active",
+                            signal_value.symbol,
+                        )
                 else:
-                    logger.info(
-                        "Signal %s for %s: recent_volume_usdt=%s baseline_usdt=%s spread_bps=%s max_allowed=%s",
-                        signal_value.signal_type,
-                        signal_value.symbol,
-                        signal_value.recent_volume_usdt,
-                        signal_value.baseline_volume_usdt,
-                        signal_value.spread_bps,
-                        signal_value.max_allowed_spread_bps,
-                    )
-                    await signal_queue.put(signal_value)
+                    symbol = signal_value.symbol
+                    signal_at = signal_value.created_at
+                    last_at = last_signal_timestamp.get(symbol)
+                    if (
+                        last_at is not None
+                        and (signal_at - last_at).total_seconds() < SIGNAL_DEBOUNCE_SECONDS
+                    ):
+                        logger.debug(
+                            "Skip BUY signal for %s: debounce active (%.1fs since last signal)",
+                            symbol,
+                            (signal_at - last_at).total_seconds(),
+                        )
+                    else:
+                        last_signal_timestamp[symbol] = signal_at
+                        logger.info(
+                            "Signal %s for %s: recent_volume_usdc=%s baseline_usdc=%s spread_bps=%s max_allowed=%s",
+                            signal_value.signal_type,
+                            signal_value.symbol,
+                            signal_value.recent_volume_usdc,
+                            signal_value.baseline_volume_usdc,
+                            signal_value.spread_bps,
+                            signal_value.max_allowed_spread_bps,
+                        )
+                        await signal_queue.put(signal_value)
         finally:
             market_queue.task_done()
 
@@ -147,25 +208,80 @@ async def strategy_worker(
 async def execution_worker(
     order_engine: OrderEngine,
     position_manager: PositionManager,
+    kill_switch: KillSwitch,
+    market_regime: MarketRegimeFilter,
     signal_queue: asyncio.Queue[SpreadSignal],
     notifier: TelegramNotifier | None = None
 ) -> None:
     while True:
         signal_value = await signal_queue.get()
         try:
-            if await position_manager.has_open_position(signal_value.symbol):
+            if kill_switch.is_locked:
+                logger.debug(
+                    "Skip BUY execution for %s: kill switch locked (entries blocked, exits still active)",
+                    signal_value.symbol,
+                )
+            elif not market_regime.is_market_bullish:
+                logger.warning(
+                    "Skipping BUY signal for %s because BTC is trading below 1H EMA 20",
+                    signal_value.symbol,
+                )
+            elif await position_manager.has_open_position(signal_value.symbol):
                 logger.debug(
                     "Skip BUY execution for %s: position already open (queued signal drained)",
                     signal_value.symbol,
                 )
             elif await position_manager.is_in_cooldown(signal_value.symbol):
-                logger.debug(
-                    "Skip BUY execution for %s: re-entry cooldown active",
-                    signal_value.symbol,
-                )
+                remaining = await position_manager.cooldown_remaining_minutes(signal_value.symbol)
+                if (
+                    remaining is not None
+                    and remaining * 60 > position_manager.settings.re_entry_cooldown_seconds
+                ):
+                    logger.warning(
+                        "Skipping BUY for %s. Symbol is in %d-minute cooldown to prevent fee bleed.",
+                        signal_value.symbol,
+                        remaining,
+                    )
+                else:
+                    logger.debug(
+                        "Skip BUY execution for %s: re-entry cooldown active",
+                        signal_value.symbol,
+                    )
             else:
-                limit_price = signal_value.limit_price
-                dynamic_amount = order_engine.config.default_order_usdt_amount / limit_price
+                signal_ask = signal_value.limit_price
+                fresh_ask = await order_engine.fetch_best_ask_price(signal_value.symbol)
+                if fresh_ask is None or fresh_ask <= 0:
+                    current_ask = signal_ask
+                    logger.warning(
+                        "Fresh REST ask unavailable for %s; falling back to signal ask %s",
+                        signal_value.symbol,
+                        signal_ask,
+                    )
+                else:
+                    current_ask = fresh_ask
+                    max_slippage = position_manager.settings.max_execution_slippage_pct
+                    if max_slippage > 0 and signal_ask > 0:
+                        slippage_pct = ((fresh_ask - signal_ask) / signal_ask) * Decimal("100")
+                        if slippage_pct > max_slippage:
+                            logger.warning(
+                                "WARNING: Skipping BUY for %s. Execution price (%s) is too far from "
+                                "signal price (%s). Slippage exceeded %s%%.",
+                                signal_value.symbol,
+                                fresh_ask,
+                                signal_ask,
+                                max_slippage,
+                            )
+                            continue
+                    if fresh_ask != signal_ask:
+                        logger.info(
+                            "Fresh REST ask for %s: %s (signal ask: %s)",
+                            signal_value.symbol,
+                            fresh_ask,
+                            signal_ask,
+                        )
+
+                target_price = (current_ask * Decimal("1.0003")).quantize(current_ask)
+                dynamic_amount = order_engine.config.default_order_usdc_amount / current_ask
 
                 request = OrderRequest(
                     symbol=signal_value.symbol,
@@ -173,7 +289,7 @@ async def execution_worker(
                     order_type=OrderType.LIMIT,
                     time_in_force=TimeInForce.IOC,
                     amount=dynamic_amount,
-                    price=limit_price,
+                    price=target_price,
                 )
                 result = await order_engine.submit_order(request)
                 logger.info(
@@ -188,12 +304,12 @@ async def execution_worker(
                     if notifier:
                         await notifier.send_message(
                             f"❌ <b>{is_dry_run}ORDER REJECTED</b>\nSymbol: {result.symbol}\n"
-                            f"LIMIT IOC @ {limit_price}"
+                            f"LIMIT IOC @ {target_price}"
                         )
                 elif result.status == OrderStatus.CANCELED:
                     if notifier:
                         await notifier.send_message(
-                            f"⚠️ <b>{is_dry_run}IOC NOT FILLED</b>\nSymbol: {result.symbol}\nLimit: {limit_price}"
+                            f"⚠️ <b>{is_dry_run}IOC NOT FILLED</b>\nSymbol: {result.symbol}\nLimit: {target_price}"
                         )
                 elif result.filled_amount > 0:
                     filled_amount = order_engine.round_holding_amount(result.symbol, result.filled_amount)
@@ -201,11 +317,17 @@ async def execution_worker(
                     if filled_amount < min_qty:
                         logger.warning("IOC fill below minQty for %s; not opening position", result.symbol)
                     else:
-                        executed_price = result.executed_price or limit_price
+                        executed_price = result.executed_price or target_price
+                        initial_bid = (
+                            signal_value.snapshot.bid.price
+                            if signal_value.snapshot.bid is not None
+                            else None
+                        )
                         await position_manager.add_position(
                             symbol=result.symbol,
                             amount=filled_amount,
                             entry_price=executed_price,
+                            initial_bid=initial_bid,
                         )
                         partial_note = ""
                         if result.status == OrderStatus.PARTIAL:
@@ -213,18 +335,55 @@ async def execution_worker(
                         if notifier:
                             await notifier.send_message(
                                 f"🟢 <b>{is_dry_run}BUY (LIMIT IOC)</b>\nSymbol: {result.symbol}\n"
-                                f"Amount: {filled_amount}\nLimit: {limit_price}\n"
+                                f"Amount: {filled_amount}\nLimit: {target_price}\n"
                                 f"Price: {executed_price}{partial_note}"
                             )
+        except ExecutionLockedError as exc:
+            logger.warning("Execution blocked by kill switch: %s", exc)
+        except Exception as exc:
+            logger.error("Execution worker error: %s", exc, exc_info=True)
+            if notifier:
+                await notifier.send_message(
+                    f"❌ <b>CRITICAL EXECUTION ERROR</b>\nOrder submission failed:\n{exc}"
+                )
         finally:
             signal_queue.task_done()
 
 
-async def balance_monitor(settings: BotSettings, order_engine: OrderEngine, kill_switch: KillSwitch) -> None:
+async def compute_total_equity(
+    order_engine: OrderEngine,
+    position_manager: PositionManager,
+) -> Decimal | None:
+    total_balance = await order_engine.fetch_total_balance_usdc()
+    if total_balance is None:
+        return None
+    async with position_manager._lock:
+        open_positions_value = sum(
+            (
+                position.amount * position.highest_price
+                for position in position_manager.positions.values()
+            ),
+            Decimal("0"),
+        )
+    return total_balance + open_positions_value
+
+
+async def balance_monitor(
+    settings: BotSettings,
+    order_engine: OrderEngine,
+    kill_switch: KillSwitch,
+    position_manager: PositionManager,
+) -> None:
+    async def recheck_equity() -> Decimal | None:
+        return await compute_total_equity(order_engine, position_manager)
+
     while True:
-        total_balance = await order_engine.fetch_total_balance_usdt()
-        if total_balance is not None:
-            await kill_switch.record_balance_snapshot(total_balance)
+        total_equity = await compute_total_equity(order_engine, position_manager)
+        if total_equity is not None:
+            await kill_switch.record_balance_snapshot(
+                total_equity,
+                recheck_equity=recheck_equity,
+            )
         await asyncio.sleep(settings.balance_check_interval_seconds)
 
 
@@ -269,6 +428,7 @@ async def sanity_check_worker(settings: BotSettings, sanity_checker: SanityCheck
 async def telegram_command_worker(
     settings: BotSettings,
     kill_switch: KillSwitch,
+    order_engine: OrderEngine,
     trade_store: TradeStore,
     position_manager: PositionManager,
     notifier: TelegramNotifier | None,
@@ -293,7 +453,29 @@ async def telegram_command_worker(
                         RiskEventType.TELEGRAM_COMMAND,
                         f"Telegram kill command received from chat {command.chat_id}",
                     )
-                    return
+                    if notifier:
+                        await notifier.send_message(
+                            "🚨 <b>KILL SWITCH ACTIVE!</b>\nNew entries blocked.\n"
+                            "Open positions still monitored for exit.\n"
+                            "Send /unlock to resume BUY signals."
+                        )
+                    continue
+                if command.command == TelegramCommandType.UNLOCK:
+                    current_equity = await compute_total_equity(order_engine, position_manager)
+                    unlocked = await kill_switch.unlock(
+                        f"Telegram unlock command received from chat {command.chat_id}",
+                        current_equity=current_equity,
+                    )
+                    if notifier:
+                        if unlocked:
+                            await notifier.send_message(
+                                "🔓 Kill Switch uzaktan açıldı! Bot yeni alım (BUY) sinyallerini kabul etmeye tekrar başladı."
+                            )
+                        else:
+                            await notifier.send_message(
+                                "ℹ️ Kill Switch zaten açıktı. Yeni bir işlem yapılmadı."
+                            )
+                    continue
                 if notifier is None:
                     continue
                 if command.command == TelegramCommandType.STATS:
@@ -316,7 +498,7 @@ async def kill_switch_monitor(kill_switch: KillSwitch, notifier: TelegramNotifie
     latest_event = kill_switch.events[-1] if kill_switch.events else None
     reason = latest_event.reason if latest_event else "unknown"
     logger.critical("Kill switch locked execution: %s", reason)
-    await notifier.send_message(f"🚨 <b>KILL SWITCH ACTIVE!</b>\nAll trading stopped.\nReason: {reason}")
+    await notifier.send_message(f"🚨 <b>KILL SWITCH ACTIVE!</b>\nNew entries blocked.\nOpen positions still monitored for exit.\nReason: {reason}")
 
 async def main() -> None:
     settings = BotSettings.from_env()
@@ -354,6 +536,13 @@ async def main() -> None:
     await order_engine.load_exchange_filters(settings.symbols)
     await order_engine.connect()
 
+    market_regime = MarketRegimeFilter(settings)
+    if settings.market_regime_enabled:
+        try:
+            await market_regime.refresh()
+        except Exception as exc:
+            logger.warning("Initial market regime refresh failed: %s", exc)
+
     recovered = await position_manager.recover_positions()
 
     market_queue: asyncio.Queue[MarketSnapshot] = asyncio.Queue(maxsize=1000)
@@ -379,12 +568,32 @@ async def main() -> None:
 
     tasks = [
         asyncio.create_task(feed_worker(feed, market_queue), name="feed-worker"),
-        asyncio.create_task(strategy_worker(spread_calculator, position_manager, market_queue, signal_queue), name="strategy-worker"),
-        asyncio.create_task(execution_worker(order_engine, position_manager, signal_queue, notifier), name="execution-worker"),
-        asyncio.create_task(balance_monitor(settings, order_engine, kill_switch), name="balance-monitor"),
+        asyncio.create_task(
+            strategy_worker(
+                spread_calculator,
+                position_manager,
+                kill_switch,
+                market_regime,
+                market_queue,
+                signal_queue,
+            ),
+            name="strategy-worker",
+        ),
+        asyncio.create_task(
+            execution_worker(order_engine, position_manager, kill_switch, market_regime, signal_queue, notifier),
+            name="execution-worker",
+        ),
+        asyncio.create_task(
+            market_regime_worker(settings, market_regime),
+            name="market-regime-worker",
+        ),
+        asyncio.create_task(
+            balance_monitor(settings, order_engine, kill_switch, position_manager),
+            name="balance-monitor",
+        ),
         asyncio.create_task(sanity_check_worker(settings, sanity_checker, market_queue, signal_queue, notifier), name="sanity-check-worker"),
         asyncio.create_task(
-            telegram_command_worker(settings, kill_switch, trade_store, position_manager, notifier),
+            telegram_command_worker(settings, kill_switch, order_engine, trade_store, position_manager, notifier),
             name="telegram-command-worker",
         ),
         asyncio.create_task(kill_switch_monitor(kill_switch, notifier), name="kill-switch-monitor"),
@@ -400,6 +609,7 @@ async def main() -> None:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await market_regime.close()
         await order_engine.close()
 
 if __name__ == "__main__":
