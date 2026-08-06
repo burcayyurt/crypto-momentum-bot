@@ -17,6 +17,8 @@ htmlcov/
 # Bot runtime data (balances, open positions, trade history)
 data/*
 !data/.gitkeep
+logs.txt
+trades.csv
 
 # IDE / OS / editor history
 .DS_Store
