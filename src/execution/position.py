@@ -13,6 +13,7 @@ class ExitReason(str, Enum):
     TIMEOUT = "timeout"
     MOMENTUM_FADE = "momentum_fade"
     MANUAL = "manual"
+    DUST_WRITEOFF = "dust_writeoff"
 
 
 class Position(BaseModel):

@@ -21,6 +21,7 @@ class MarketRegimeConfig(BaseModel):
     refresh_seconds: int = Field(default=90, gt=0)
     ohlcv_limit: int = Field(default=50, gt=0)
     use_testnet: bool = False
+    hysteresis_pct: Decimal = Field(default=Decimal("0.1"), ge=Decimal("0"))
 
 
 def compute_ema(closes: list[Decimal], period: int) -> Decimal:
@@ -43,6 +44,7 @@ class MarketRegimeFilter:
             timeframe=settings.market_regime_timeframe,
             refresh_seconds=settings.market_regime_refresh_seconds,
             use_testnet=settings.binance_testnet,
+            hysteresis_pct=settings.market_regime_hysteresis_pct,
         )
         self._lock = asyncio.Lock()
         self._exchange: Any | None = None
@@ -126,11 +128,21 @@ class MarketRegimeFilter:
             return
 
         btc_price = Decimal(str(last_price))
-        is_bullish = btc_price > ema_value
+        # Hysteresis dead-band around the EMA to stop bullish/bearish flicker
+        # when price hovers right at the crossover. Flipping bullish requires
+        # clearing the upper band; flipping bearish requires breaking the lower
+        # band. Inside the band the previous regime is retained.
+        buffer = ema_value * (self.config.hysteresis_pct / Decimal("100"))
+        upper_band = ema_value + buffer
+        lower_band = ema_value - buffer
         updated_at = datetime.now(timezone.utc)
 
         async with self._lock:
             previous = self._is_market_bullish
+            if previous:
+                is_bullish = btc_price >= lower_band
+            else:
+                is_bullish = btc_price > upper_band
             self._is_market_bullish = is_bullish
             self._btc_price = btc_price
             self._ema_value = ema_value

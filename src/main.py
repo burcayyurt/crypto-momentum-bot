@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -15,7 +15,7 @@ from src.core.sanity_check import (
     TelegramKillSwitchConfig,
     TelegramNotifier,
 )
-from src.data.binance_ws import BinanceWebSocketConfig, BinanceWebSocketFeed, MarketSnapshot
+from src.data.binance_ws import BinanceWebSocketConfig, BinanceWebSocketFeed, MarketSnapshot, OrderBookLevel
 from src.execution.order_engine import (
     OrderEngine,
     OrderEngineConfig,
@@ -43,11 +43,28 @@ logger = logging.getLogger(__name__)
 SIGNAL_DEBOUNCE_SECONDS = 5.0
 
 
+# Third-party loggers that emit per-frame/per-request records. At LOG_LEVEL=DEBUG
+# these bury the strategy's own diagnostics under WebSocket frame dumps, so pin
+# them to WARNING regardless of the configured level.
+_NOISY_LIBRARY_LOGGERS = (
+    "websockets",
+    "websockets.client",
+    "aiohttp",
+    "aiohttp.client",
+    "asyncio",
+    "ccxt",
+    "ccxt.base.exchange",
+    "urllib3",
+)
+
+
 def configure_logging(settings: BotSettings) -> None:
     logging.basicConfig(
         level=settings.log_level,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
+    for name in _NOISY_LIBRARY_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def build_feed(settings: BotSettings) -> BinanceWebSocketFeed:
@@ -68,6 +85,7 @@ def build_spread_calculator(settings: BotSettings) -> SpreadCalculator:
             min_order_usdc_amount=settings.default_order_usdc_amount,
             min_signal_candle_retr_pct=settings.min_signal_candle_retr_pct,
             min_candle_body_ratio=settings.min_candle_body_ratio,
+            entry_confirmation_seconds=settings.entry_confirmation_seconds,
         )
     )
 
@@ -129,6 +147,39 @@ async def market_regime_worker(
         await asyncio.sleep(settings.market_regime_refresh_seconds)
 
 
+async def position_exit_monitor_worker(
+    settings: BotSettings,
+    order_engine: OrderEngine,
+    position_manager: PositionManager,
+) -> None:
+    poll_seconds = settings.position_exit_poll_seconds
+    if poll_seconds <= 0:
+        logger.info("Position exit REST poll is disabled (WebSocket only)")
+        return
+
+    logger.info("Position exit REST poll enabled every %ss for open positions", poll_seconds)
+    while True:
+        await asyncio.sleep(poll_seconds)
+        symbols = await position_manager.list_open_symbols()
+        if not symbols:
+            continue
+
+        now = datetime.now(timezone.utc)
+        for symbol in symbols:
+            try:
+                bid = await order_engine.fetch_best_bid_price(symbol)
+                if bid is None or bid <= 0:
+                    continue
+                snapshot = MarketSnapshot(
+                    symbol=symbol,
+                    bid=OrderBookLevel(price=bid, quantity=Decimal("0")),
+                    event_time=now,
+                )
+                await position_manager.on_market_snapshot(snapshot)
+            except Exception as exc:
+                logger.warning("Position exit poll failed for %s: %s", symbol, exc)
+
+
 async def strategy_worker(
     spread_calculator: SpreadCalculator,
     position_manager: PositionManager,
@@ -161,20 +212,21 @@ async def strategy_worker(
                         signal_value.symbol,
                     )
                 elif await position_manager.is_in_cooldown(signal_value.symbol):
-                    remaining = await position_manager.cooldown_remaining_minutes(signal_value.symbol)
+                    remaining_seconds = await position_manager.cooldown_remaining_seconds(signal_value.symbol)
                     if (
-                        remaining is not None
-                        and remaining * 60 > position_manager.settings.re_entry_cooldown_seconds
+                        remaining_seconds is not None
+                        and remaining_seconds > position_manager.settings.re_entry_cooldown_seconds
                     ):
                         logger.warning(
                             "Skipping BUY for %s. Symbol is in %d-minute cooldown to prevent fee bleed.",
                             signal_value.symbol,
-                            remaining,
+                            max(1, -(-remaining_seconds // 60)),
                         )
                     else:
                         logger.debug(
-                            "Skip BUY signal for %s: re-entry cooldown active",
+                            "Skip BUY signal for %s: re-entry cooldown active (%ss left)",
                             signal_value.symbol,
+                            remaining_seconds,
                         )
                 else:
                     symbol = signal_value.symbol
@@ -205,6 +257,27 @@ async def strategy_worker(
             market_queue.task_done()
 
 
+async def _has_sufficient_usdc_balance(order_engine: OrderEngine, symbol: str) -> bool:
+    """Return False when live free USDC cannot cover the configured order notional.
+
+    Returns True in simulated mode (balance unavailable) so dry-run is unaffected.
+    A small buffer is added to cover taker fees.
+    """
+    free_usdc = await order_engine.fetch_free_balance("USDC")
+    if free_usdc is None:
+        return True
+    required = order_engine.config.default_order_usdc_amount * Decimal("1.002")
+    if free_usdc < required:
+        logger.warning(
+            "Skipping BUY for %s: insufficient free USDC (%.4f available, ~%.4f needed).",
+            symbol,
+            free_usdc,
+            required,
+        )
+        return False
+    return True
+
+
 async def execution_worker(
     order_engine: OrderEngine,
     position_manager: PositionManager,
@@ -232,21 +305,35 @@ async def execution_worker(
                     signal_value.symbol,
                 )
             elif await position_manager.is_in_cooldown(signal_value.symbol):
-                remaining = await position_manager.cooldown_remaining_minutes(signal_value.symbol)
+                remaining_seconds = await position_manager.cooldown_remaining_seconds(signal_value.symbol)
                 if (
-                    remaining is not None
-                    and remaining * 60 > position_manager.settings.re_entry_cooldown_seconds
+                    remaining_seconds is not None
+                    and remaining_seconds > position_manager.settings.re_entry_cooldown_seconds
                 ):
                     logger.warning(
                         "Skipping BUY for %s. Symbol is in %d-minute cooldown to prevent fee bleed.",
                         signal_value.symbol,
-                        remaining,
+                        max(1, -(-remaining_seconds // 60)),
                     )
                 else:
                     logger.debug(
-                        "Skip BUY execution for %s: re-entry cooldown active",
+                        "Skip BUY execution for %s: re-entry cooldown active (%ss left)",
                         signal_value.symbol,
+                        remaining_seconds,
                     )
+            elif (
+                position_manager.settings.max_concurrent_positions > 0
+                and await position_manager.open_position_count()
+                >= position_manager.settings.max_concurrent_positions
+            ):
+                logger.warning(
+                    "Skipping BUY for %s: max concurrent positions reached (%d open, limit %d).",
+                    signal_value.symbol,
+                    await position_manager.open_position_count(),
+                    position_manager.settings.max_concurrent_positions,
+                )
+            elif not await _has_sufficient_usdc_balance(order_engine, signal_value.symbol):
+                pass
             else:
                 signal_ask = signal_value.limit_price
                 fresh_ask = await order_engine.fetch_best_ask_price(signal_value.symbol)
@@ -357,14 +444,7 @@ async def compute_total_equity(
     total_balance = await order_engine.fetch_total_balance_usdc()
     if total_balance is None:
         return None
-    async with position_manager._lock:
-        open_positions_value = sum(
-            (
-                position.amount * position.highest_price
-                for position in position_manager.positions.values()
-            ),
-            Decimal("0"),
-        )
+    open_positions_value = await position_manager.open_positions_value()
     return total_balance + open_positions_value
 
 
@@ -533,8 +613,28 @@ async def main() -> None:
         notifier,
     )
 
+    async def _alert_startup_failure(exc: Exception, stage: str) -> None:
+        # Any unhandled exception during startup previously crashed the
+        # process silently (notifier existed but had never sent a message
+        # yet), leaving any open position completely unmonitored during a
+        # crash-restart loop. Alert first, then re-raise: the bot cannot
+        # safely trade live in a half-initialized state, but the operator
+        # must know immediately, and which stage failed.
+        logger.critical("Startup failed during %s: %s", stage, exc, exc_info=True)
+        await notifier.send_message(
+            "🚨 <b>STARTUP FAILED</b>\n"
+            f"Stage: {stage}\n"
+            f"Error: {type(exc).__name__}: {exc}\n"
+            "Bot is NOT running. Any open position is currently UNMONITORED.\n"
+            "Check API key permissions / IP whitelist and verify positions manually."
+        )
+
     await order_engine.load_exchange_filters(settings.symbols)
-    await order_engine.connect()
+    try:
+        await order_engine.connect()
+    except Exception as exc:
+        await _alert_startup_failure(exc, "Binance connect()")
+        raise
 
     market_regime = MarketRegimeFilter(settings)
     if settings.market_regime_enabled:
@@ -543,7 +643,11 @@ async def main() -> None:
         except Exception as exc:
             logger.warning("Initial market regime refresh failed: %s", exc)
 
-    recovered = await position_manager.recover_positions()
+    try:
+        recovered = await position_manager.recover_positions()
+    except Exception as exc:
+        await _alert_startup_failure(exc, "position recovery (recover_positions)")
+        raise
 
     market_queue: asyncio.Queue[MarketSnapshot] = asyncio.Queue(maxsize=1000)
     signal_queue: asyncio.Queue[SpreadSignal] = asyncio.Queue(maxsize=100)
@@ -586,6 +690,10 @@ async def main() -> None:
         asyncio.create_task(
             market_regime_worker(settings, market_regime),
             name="market-regime-worker",
+        ),
+        asyncio.create_task(
+            position_exit_monitor_worker(settings, order_engine, position_manager),
+            name="position-exit-monitor",
         ),
         asyncio.create_task(
             balance_monitor(settings, order_engine, kill_switch, position_manager),

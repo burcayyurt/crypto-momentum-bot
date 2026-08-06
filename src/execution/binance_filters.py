@@ -231,3 +231,9 @@ class BinanceFilterStore:
         if filters is None:
             return Decimal("0")
         return filters.min_qty
+
+    def min_notional(self, symbol: str) -> Decimal:
+        filters = self._filters.get(symbol)
+        if filters is None:
+            return Decimal("0")
+        return filters.min_notional

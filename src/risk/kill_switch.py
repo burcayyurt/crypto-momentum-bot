@@ -45,6 +45,12 @@ def _utc_today() -> date:
     return datetime.now(timezone.utc).date()
 
 
+# Locks triggered by a human stay locked until a human unlocks them. They must
+# survive the UTC-midnight daily reset so the bot never silently resumes live
+# trading after an operator pulled the kill switch.
+_STICKY_LOCK_EVENTS = frozenset({RiskEventType.TELEGRAM_COMMAND, RiskEventType.MANUAL})
+
+
 class KillSwitch:
     def __init__(self, config: RiskConfig | None = None) -> None:
         self.config = config or RiskConfig()
@@ -57,6 +63,7 @@ class KillSwitch:
         self._daily_high_water_mark: Decimal | None = None
         self._last_balance: Decimal | None = None
         self._consecutive_cancellations = 0
+        self._requires_manual_unlock = False
 
     @property
     def is_locked(self) -> bool:
@@ -100,6 +107,7 @@ class KillSwitch:
     ) -> bool:
         async with self._lock:
             was_locked = self._locked_event.is_set()
+            sticky_lock = self._requires_manual_unlock
             today = _utc_today()
             self._daily_utc_date = today
             self._daily_start_balance = total_balance_usdc
@@ -107,16 +115,22 @@ class KillSwitch:
             self._last_balance = total_balance_usdc
             self._consecutive_cancellations = 0
 
-            if auto_unlock and was_locked:
+            did_auto_unlock = auto_unlock and was_locked and not sticky_lock
+            if did_auto_unlock:
                 self._locked_event.clear()
                 self._events.clear()
 
-        if auto_unlock and was_locked:
+        if did_auto_unlock:
             logger.warning(
                 "%s Kill switch unlocked for new UTC day %s (reference balance=%s)",
                 reason,
                 today.isoformat(),
                 total_balance_usdc,
+            )
+        elif auto_unlock and was_locked and sticky_lock:
+            logger.warning(
+                "%s Daily reset kept kill switch LOCKED (manual/Telegram lock requires explicit /unlock)",
+                reason,
             )
         else:
             logger.info(
@@ -261,6 +275,7 @@ class KillSwitch:
                 return
             logger.critical("KILL SWITCH TRIPPED! Type: %s, Reason: %s", event_type.value, reason)
             self._events.append(RiskEvent(event_type=event_type, reason=reason))
+            self._requires_manual_unlock = event_type in _STICKY_LOCK_EVENTS
             self._locked_event.set()
 
     async def unlock(self, reason: str, *, current_equity: Decimal | None = None) -> bool:
@@ -269,6 +284,7 @@ class KillSwitch:
             previous_hwm = self._daily_high_water_mark
             self._locked_event.clear()
             self._consecutive_cancellations = 0
+            self._requires_manual_unlock = False
             self._events.clear()
 
             if current_equity is not None:

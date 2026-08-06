@@ -28,10 +28,13 @@ The bot automatically manages open positions to protect your capital and lock in
 
 ```env
 INITIAL_SL_PCT=0.98              # multiplier: 0.98 => 2% max loss floor from entry
-TRAILING_CALLBACK_PCT=0.005        # 0.5% pullback from peak once trailing is armed
-TRAILING_ARM_PCT=0.003             # trailing activates after +0.3% above entry
+TRAILING_CALLBACK_PCT=0.005        # 0.5% pullback from peak (decimal fraction; or use 0.5 for percent points)
+TRAILING_ARM_PCT=0.003             # trailing activates after +0.3% above entry (same unit rules)
+BREAK_EVEN_TRIGGER_PCT=0.5         # percent points: 0.5 => +0.5% peak gain triggers break-even stop
 RE_ENTRY_COOLDOWN_SECONDS=30
 ```
+
+Exit priority on each market tick: **stop / break-even / trailing first**, then momentum fade, then position timeout.
 
 ## Setup
 

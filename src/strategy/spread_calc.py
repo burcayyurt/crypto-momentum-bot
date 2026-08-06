@@ -59,12 +59,31 @@ class SpreadCalculatorConfig(BaseModel):
     )
     min_signal_candle_retr_pct: Decimal = Field(default=Decimal("0.8"), ge=Decimal("0"))
     min_candle_body_ratio: Decimal = Field(default=Decimal("0.60"), ge=Decimal("0"), le=Decimal("1"))
+    entry_confirmation_seconds: int = Field(
+        default=5,
+        ge=0,
+        description=(
+            "Momentum+spike conditions must hold continuously for this long before a BUY "
+            "fires, so the entry isn't placed at the exact top tick of a spike that is "
+            "already exhausted (0 = fire immediately, old behavior)"
+        ),
+    )
 
 
 class SpreadCalculator:
     def __init__(self, config: SpreadCalculatorConfig | None = None) -> None:
         self.config = config or SpreadCalculatorConfig()
         self._samples: dict[str, deque[TradeSample]] = defaultdict(deque)
+        # Edge-triggered gate: emit at most one BUY per volume-spike event.
+        # Latched while the spike condition holds; released when volume normalizes.
+        self._spike_latched: dict[str, bool] = defaultdict(bool)
+        # Timestamp when momentum+spike conditions first became true for the
+        # current spike event; None while unconfirmed. Used to require the
+        # setup to survive a short confirmation window before entering, since
+        # firing on the very first qualifying tick tends to buy the exact top
+        # of a spike that is already exhausted (see stop_loss post-mortem:
+        # many entries never traded above entry price even once).
+        self._momentum_confirmed_since: dict[str, datetime | None] = defaultdict(lambda: None)
 
     def on_market_snapshot(self, snapshot: MarketSnapshot) -> SpreadSignal | None:
         if snapshot.trade_quantity > 0 and snapshot.trade_price is not None:
@@ -111,47 +130,82 @@ class SpreadCalculator:
             has_sufficient_book_depth,
         )
 
-        if has_volume_spike and is_spread_tight and has_sufficient_book_depth:
-            candle_metrics = self._signal_candle_metrics(snapshot.symbol, snapshot.event_time)
-            if candle_metrics is None:
-                logger.debug(
-                    "Skipping BUY for %s. Volume spiked but price change (0.00%%) or candle body (0.00) "
-                    "failed momentum check.",
-                    snapshot.symbol,
-                )
-                return None
+        spike_gate = has_volume_spike and is_spread_tight and has_sufficient_book_depth
+        if not spike_gate:
+            # Volume/spread/depth back to normal: release latch so the next
+            # genuine spike can fire a fresh BUY signal.
+            self._spike_latched[snapshot.symbol] = False
+            self._momentum_confirmed_since[snapshot.symbol] = None
+            return None
 
-            passes_momentum = (
-                candle_metrics.is_bullish
-                and candle_metrics.retr_pct >= self.config.min_signal_candle_retr_pct
-                and candle_metrics.body_ratio >= self.config.min_candle_body_ratio
+        candle_metrics = self._signal_candle_metrics(snapshot.symbol, snapshot.event_time)
+        if candle_metrics is None:
+            logger.debug(
+                "Skipping BUY for %s. Volume spiked but price change (0.00%%) or candle body (0.00) "
+                "failed momentum check.",
+                snapshot.symbol,
             )
-            if not passes_momentum:
-                logger.debug(
-                    "Skipping BUY for %s. Volume spiked but price change (%.2f%%) or candle body (%.2f) "
-                    "failed momentum check.",
-                    snapshot.symbol,
-                    candle_metrics.retr_pct,
-                    candle_metrics.body_ratio,
-                )
-                return None
+            self._momentum_confirmed_since[snapshot.symbol] = None
+            return None
 
-            return SpreadSignal(
-                symbol=snapshot.symbol,
-                signal_type=SpreadSignalType.BUY,
-                snapshot=snapshot,
-                limit_price=snapshot.ask.price,
-                recent_volume_usdc=recent_volume_usdc,
-                baseline_volume_usdc=baseline_volume_usdc,
-                spread_bps=spread_bps,
-                max_allowed_spread_bps=self.config.max_allowed_spread_bps,
-                reason=(
-                    "Volume spiked with bullish momentum "
-                    f"(price +{candle_metrics.retr_pct:.2f}%, body {candle_metrics.body_ratio:.2f})"
-                ),
-                created_at=snapshot.received_at,
+        passes_momentum = (
+            candle_metrics.is_bullish
+            and candle_metrics.retr_pct >= self.config.min_signal_candle_retr_pct
+            and candle_metrics.body_ratio >= self.config.min_candle_body_ratio
+        )
+        if not passes_momentum:
+            logger.debug(
+                "Skipping BUY for %s. Volume spiked but price change (%.2f%%) or candle body (%.2f) "
+                "failed momentum check.",
+                snapshot.symbol,
+                candle_metrics.retr_pct,
+                candle_metrics.body_ratio,
             )
-        return None
+            self._momentum_confirmed_since[snapshot.symbol] = None
+            return None
+
+        if self._spike_latched[snapshot.symbol]:
+            # Already emitted once for this spike event; stay silent until the
+            # spike condition clears. Prevents per-tick BUY spam and cooldown log floods.
+            return None
+
+        # Require the setup to survive a short confirmation window instead of
+        # firing on the first qualifying tick. The candle metrics use a
+        # trailing window ending "now", so the very first pass is often the
+        # exact local top; re-checking a few seconds later on the
+        # (now-shifted) window naturally fails passes_momentum if the move
+        # has already reversed, and only fires if it's genuinely continuing.
+        confirmed_since = self._momentum_confirmed_since[snapshot.symbol]
+        if confirmed_since is None:
+            self._momentum_confirmed_since[snapshot.symbol] = snapshot.event_time
+            logger.debug(
+                "Calc [%s]: momentum conditions met, awaiting %ds confirmation before entry",
+                snapshot.symbol,
+                self.config.entry_confirmation_seconds,
+            )
+            return None
+
+        held_for_seconds = (snapshot.event_time - confirmed_since).total_seconds()
+        if held_for_seconds < self.config.entry_confirmation_seconds:
+            return None
+
+        self._spike_latched[snapshot.symbol] = True
+
+        return SpreadSignal(
+            symbol=snapshot.symbol,
+            signal_type=SpreadSignalType.BUY,
+            snapshot=snapshot,
+            limit_price=snapshot.ask.price,
+            recent_volume_usdc=recent_volume_usdc,
+            baseline_volume_usdc=baseline_volume_usdc,
+            spread_bps=spread_bps,
+            max_allowed_spread_bps=self.config.max_allowed_spread_bps,
+            reason=(
+                "Volume spiked with bullish momentum "
+                f"(price +{candle_metrics.retr_pct:.2f}%, body {candle_metrics.body_ratio:.2f})"
+            ),
+            created_at=snapshot.received_at,
+        )
 
     @staticmethod
     def _level_liquidity_usdc(level: OrderBookLevel) -> Decimal:

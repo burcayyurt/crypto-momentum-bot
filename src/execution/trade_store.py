@@ -143,9 +143,17 @@ def build_trade_result(
     exit_reason: ExitReason,
     dry_run: bool,
     opened_at: datetime,
+    taker_fee_bps: Decimal = Decimal("10"),
 ) -> TradeResult:
-    realized_pnl = (exit_price - entry_price) * amount
-    realized_pnl_pct = ((exit_price - entry_price) / entry_price) * Decimal("100")
+    # Net PnL: spot round-trip pays a taker fee on both the buy and the sell leg.
+    # Reporting gross PnL understates losses by roughly 2x the per-side fee.
+    fee_ratio = taker_fee_bps / Decimal("10000")
+    gross_pnl = (exit_price - entry_price) * amount
+    entry_fee = entry_price * amount * fee_ratio
+    exit_fee = exit_price * amount * fee_ratio
+    realized_pnl = gross_pnl - entry_fee - exit_fee
+    cost_basis = entry_price * amount * (Decimal("1") + fee_ratio)
+    realized_pnl_pct = (realized_pnl / cost_basis) * Decimal("100") if cost_basis > 0 else Decimal("0")
     return TradeResult(
         trade_id=str(uuid.uuid4()),
         symbol=symbol,

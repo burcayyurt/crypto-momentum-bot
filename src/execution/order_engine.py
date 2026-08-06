@@ -118,6 +118,13 @@ class OrderEngine:
                     "defaultType": "spot",
                     "recvWindow": 10000,
                     "adjustForTimeDifference": True,
+                    # load_markets() otherwise calls signed wallet/margin sapi
+                    # endpoints (capital/config/getall, margin/allPairs) that
+                    # spot-only API keys or IP-restricted keys may lack
+                    # permission for. Neither is needed for spot trading;
+                    # skipping them keeps connect() decoupled from those scopes.
+                    "fetchCurrencies": False,
+                    "fetchMargins": False,
                 },
             }
         )
@@ -305,6 +312,12 @@ class OrderEngine:
         )
 
     async def fetch_best_ask_price(self, symbol: str) -> Decimal | None:
+        return await self._fetch_best_book_price(symbol, side="ask")
+
+    async def fetch_best_bid_price(self, symbol: str) -> Decimal | None:
+        return await self._fetch_best_book_price(symbol, side="bid")
+
+    async def _fetch_best_book_price(self, symbol: str, *, side: str) -> Decimal | None:
         is_simulated = self.config.dry_run or not self.config.enable_live_trading
         if is_simulated:
             return None
@@ -317,17 +330,17 @@ class OrderEngine:
         started = time.perf_counter()
         try:
             order_book = await exchange.fetch_order_book(symbol, limit=5)
-            asks = order_book.get("asks") or []
-            if asks:
-                ask_price = Decimal(str(asks[0][0]))
-                if ask_price > 0:
-                    return ask_price
+            levels = order_book.get(f"{side}s") or []
+            if levels:
+                level_price = Decimal(str(levels[0][0]))
+                if level_price > 0:
+                    return level_price
 
             ticker = await exchange.fetch_ticker(symbol)
-            ask_price = ticker.get("ask")
-            if ask_price is None:
+            ticker_price = ticker.get(side)
+            if ticker_price is None:
                 return None
-            parsed = Decimal(str(ask_price))
+            parsed = Decimal(str(ticker_price))
             return parsed if parsed > 0 else None
         finally:
             latency_ms = (time.perf_counter() - started) * 1000
@@ -368,6 +381,9 @@ class OrderEngine:
 
     def min_position_qty(self, symbol: str) -> Decimal:
         return self._filter_store.min_qty(symbol)
+
+    def min_order_notional(self, symbol: str) -> Decimal:
+        return self._filter_store.min_notional(symbol)
 
     @staticmethod
     async def _sync_exchange_time(exchange: Any) -> None:
