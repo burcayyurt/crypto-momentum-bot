@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import defaultdict
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -130,6 +131,11 @@ class BinanceWebSocketFeed:
         self.config = config
         self._latest_books: dict[str, tuple[OrderBookLevel | None, OrderBookLevel | None]] = {}
         self._book_states: dict[str, SymbolOrderBookState] = {}
+        # Depth events that arrive before the REST snapshot for that symbol has
+        # landed. Binance's procedure is subscribe -> buffer -> snapshot -> replay;
+        # without the buffer, every event in the subscribe/snapshot race window is
+        # lost and the book can never reach a synced state.
+        self._pending_depth: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self._stopped = asyncio.Event()
 
     def stop(self) -> None:
@@ -138,6 +144,7 @@ class BinanceWebSocketFeed:
     def _clear_local_buffers(self) -> None:
         self._latest_books.clear()
         self._book_states.clear()
+        self._pending_depth.clear()
         logger.info("Cleared local order book buffers for resync")
 
     async def stream(self) -> AsyncIterator[MarketSnapshot]:
@@ -145,7 +152,6 @@ class BinanceWebSocketFeed:
         while not self._stopped.is_set():
             try:
                 self._clear_local_buffers()
-                await self._bootstrap_from_rest_snapshots()
                 if self.config.uses_live_market_data:
                     logger.info(
                         "Market data: live Binance WS + REST depth (testnet WS unsupported for depth@100ms)."
@@ -215,6 +221,10 @@ class BinanceWebSocketFeed:
         reader_task = asyncio.create_task(reader())
         watchdog_task = asyncio.create_task(watchdog())
         try:
+            # The reader is now buffering depth events, so the snapshot can be
+            # taken without losing the updates published while it is in flight.
+            # Taking it before subscribing strands every actively-traded symbol.
+            await self._bootstrap_from_rest_snapshots()
             while True:
                 if watchdog_task.done():
                     watchdog_exc = watchdog_task.exception()
@@ -265,7 +275,44 @@ class BinanceWebSocketFeed:
         state.last_update_id = state.snapshot_last_update_id
         state.synced = True
         self._book_states[symbol] = state
+        self._replay_pending_depth(symbol)
         self._publish_top_of_book(symbol)
+
+    def _replay_pending_depth(self, symbol: str) -> None:
+        """Apply depth events buffered while the REST snapshot was in flight.
+
+        Raises SequenceGapError when the snapshot is older than the buffered
+        events (the stream moved on before the snapshot landed), which sends
+        stream() through its normal resync path.
+        """
+        state = self._book_states[symbol]
+        assert state.snapshot_last_update_id is not None
+        pending = self._pending_depth.pop(symbol, [])
+
+        applied = 0
+        for data in pending:
+            first_update_id = int(data["U"])
+            final_update_id = int(data["u"])
+            if final_update_id <= state.last_update_id:
+                continue
+            if first_update_id > state.last_update_id + 1:
+                raise SequenceGapError(
+                    f"{symbol}: buffered depth starts past snapshot "
+                    f"(U={first_update_id}, expected={state.last_update_id + 1})"
+                )
+            self._apply_depth_levels(state.bids, data.get("b", []))
+            self._apply_depth_levels(state.asks, data.get("a", []))
+            state.last_update_id = final_update_id
+            applied += 1
+
+        logger.debug(
+            "%s: order book synced (snapshot=%d, replayed %d/%d buffered events, head=%d)",
+            symbol,
+            state.snapshot_last_update_id,
+            applied,
+            len(pending),
+            state.last_update_id,
+        )
 
     def _build_stream_url(self) -> str:
         streams: list[str] = []
@@ -292,23 +339,25 @@ class BinanceWebSocketFeed:
         symbol = self._from_stream_symbol(str(data["s"]))
         state = self._book_states.get(symbol)
         if state is None or not state.synced or state.snapshot_last_update_id is None:
-            raise SequenceGapError(f"{symbol}: depth update before REST snapshot bootstrap")
+            # Snapshot still in flight; hold the event for replay instead of
+            # dropping it (see _replay_pending_depth).
+            self._pending_depth[symbol].append(data)
+            return None
 
         first_update_id = int(data["U"])
         final_update_id = int(data["u"])
 
-        if final_update_id < state.snapshot_last_update_id:
+        # last_update_id starts at the snapshot id, so this also drops events the
+        # snapshot already covers.
+        if final_update_id <= state.last_update_id:
             return None
 
-        if state.last_update_id == state.snapshot_last_update_id:
-            if not (first_update_id <= state.snapshot_last_update_id + 1 <= final_update_id):
-                return None
-        elif first_update_id > state.last_update_id + 1:
+        if first_update_id > state.last_update_id + 1:
             raise SequenceGapError(
                 f"{symbol}: sequence gap (U={first_update_id}, expected={state.last_update_id + 1}, u={final_update_id})"
             )
-        elif first_update_id < state.last_update_id + 1:
-            return None
+        # U <= last_update_id + 1 <= u: either the exact next event or one that
+        # straddles the snapshot boundary. Both are safe to apply.
 
         self._apply_depth_levels(state.bids, data.get("b", []))
         self._apply_depth_levels(state.asks, data.get("a", []))
